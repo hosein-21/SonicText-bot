@@ -1,14 +1,29 @@
-# bot.py
-import os
-import sqlite3
-from datetime import datetime, timedelta, timezone
+# -*- coding: utf-8 -*-
+"""
+ربات دوستمن: ترجمه + تبدیل متن به صدا با اشتراک (کارت به کارت)
 
-import httpx
-from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Update,
-)
+نصب:
+    pip install "python-telegram-bot>=20" requests deep-translator
+
+اجرا:
+    export BOT_TOKEN="توکن ربات"
+    export ADMIN_ID="آیدی عددی تلگرام شما"   # از @userinfobot بگیرید
+    export FISH_API_KEY="کلید Fish.audio"
+    export FISH_VOICE_ID="آیدی صدای کلون‌شده"
+    python dosteman_bot.py
+"""
+import asyncio
+import io
+import logging
+import math
+import os
+import re
+import sqlite3
+import time
+
+import requests
+from deep_translator import GoogleTranslator
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -18,317 +33,364 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
-DB_PATH = os.getenv("DB_PATH", "bot.db")
+logging.basicConfig(level=logging.INFO)
 
-PLAN_CREDITS = 150
-PLAN_DAYS = 30
-PLAN_PRICE = "۲۵۰٬۰۰۰ تومان"
+# ───────────── تنظیمات ─────────────
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+FISH_API_KEY = os.getenv("FISH_API_KEY", "")
+FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "")
 
 CARD_NUMBER = "6277601150100392"
 CARD_OWNER = "حسین حسینی"
-BANK_NAME = "پست‌بانک"
-SUPPORT = "@BotArchitect_d"
+CARD_BANK = "پست بانک"
+SUPPORT_ID = "@BotArchitect_d"
 
-LANGUAGES = {
-    "en": "انگلیسی",
-    "fa": "فارسی",
-    "ar": "عربی",
-    "tr": "ترکی",
-    "fr": "فرانسوی",
-    "de": "آلمانی",
-    "es": "اسپانیایی",
-    "ru": "روسی",
-    "zh": "چینی",
-    "hi": "هندی",
+FREE_USES = 1            # تعداد دفعات رایگان برای هر کاربر (یک جمله تست)
+FREE_MAX_CHARS = 150     # سقف طول «یک جمله» در پلن رایگان
+CHARS_PER_CREDIT = 100   # هر ۱ اعتبار = چند کاراکتر (خودتان تغییر دهید)
+MAX_CHARS = 1000         # حداکثر طول هر متن
+
+PLANS = {
+    "m1": {"title": "اشتراک یک‌ماهه", "credits": 150, "price": 250_000, "days": 30},
+    # برای افزودن پلن‌های ۳ ماهه و ۱۲ ماهه، همین‌جا اضافه کنید.
 }
 
-OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
-OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech"
+LANGS = {
+    "en": "🇬🇧 انگلیسی", "ar": "🇸🇦 عربی", "tr": "🇹🇷 ترکی",
+    "fr": "🇫🇷 فرانسوی", "de": "🇩🇪 آلمانی", "es": "🇪🇸 اسپانیایی",
+    "ru": "🇷🇺 روسی", "zh-CN": "🇨🇳 چینی", "hi": "🇮🇳 هندی", "it": "🇮🇹 ایتالیایی",
+}
+
+# ───────────── دیتابیس ─────────────
+db = sqlite3.connect("bot.db", check_same_thread=False)
+db.executescript(
+    """
+CREATE TABLE IF NOT EXISTS users(
+    user_id INTEGER PRIMARY KEY,
+    credits INTEGER DEFAULT 0,
+    expires INTEGER DEFAULT 0,
+    free_left INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS payments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    plan TEXT,
+    status TEXT DEFAULT 'pending',
+    created INTEGER
+);
+"""
+)
+db.commit()
 
 
-def now_utc():
-    return datetime.now(timezone.utc)
+def get_user(uid: int):
+    row = db.execute("SELECT credits, expires, free_left FROM users WHERE user_id=?", (uid,)).fetchone()
+    if not row:
+        db.execute("INSERT INTO users(user_id, free_left) VALUES(?,?)", (uid, FREE_USES))
+        db.commit()
+        row = (0, 0, FREE_USES)
+    credits, expires, free_left = row
+    if expires < time.time():
+        credits = 0  # اشتراک منقضی شده
+    return {"credits": credits, "expires": expires, "free_left": free_left}
 
 
-def db():
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    return con
+def fmt_date(ts: int) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
 
 
-def init_db():
-    with db() as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                language TEXT NOT NULL DEFAULT 'en',
-                credits INTEGER NOT NULL DEFAULT 0,
-                expires_at TEXT
-            )
-        """)
-
-
-def ensure_user(user_id: int):
-    with db() as con:
-        con.execute(
-            "INSERT OR IGNORE INTO users(user_id) VALUES (?)",
-            (user_id,),
-        )
-
-
-def get_user(user_id: int):
-    ensure_user(user_id)
-    with db() as con:
-        return con.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
-
-
-def is_subscription_active(user) -> bool:
-    if not user["expires_at"]:
+def is_one_sentence(text: str) -> bool:
+    """متن رایگان فقط باید یک جمله و کوتاه باشد."""
+    if len(text) > FREE_MAX_CHARS:
         return False
-    return datetime.fromisoformat(user["expires_at"]) > now_utc()
+    parts = [p for p in re.split(r"[.!?؟…\n]+", text) if p.strip()]
+    return len(parts) <= 1
 
 
-def consume_credit(user_id: int) -> bool:
-    with db() as con:
-        row = con.execute(
-            "SELECT credits, expires_at FROM users WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
+# ───────────── ترجمه و صدا ─────────────
+def translate_sync(text: str, lang: str) -> str:
+    return GoogleTranslator(source="auto", target=lang).translate(text)
 
-        if not row or row["credits"] <= 0 or not row["expires_at"]:
-            return False
 
-        if datetime.fromisoformat(row["expires_at"]) <= now_utc():
-            return False
+def tts_sync(text: str) -> bytes:
+    # مستندات Fish.audio را برای نسخه‌ی API چک کنید؛ ساختار ممکن است تغییر کند.
+    r = requests.post(
+        "https://api.fish.audio/v1/tts",
+        headers={"Authorization": f"Bearer {FISH_API_KEY}"},
+        json={"text": text, "reference_id": FISH_VOICE_ID, "format": "mp3"},
+        timeout=120,
+    )
+    r.raise_for_status()
+    return r.content
 
-        cur = con.execute(
-            """UPDATE users SET credits = credits - 1
-               WHERE user_id = ? AND credits > 0""",
-            (user_id,),
-        )
-        return cur.rowcount == 1
+
+# ───────────── دستورات کاربر ─────────────
+def main_menu():
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("💎 خرید اشتراک", callback_data="plans")],
+            [InlineKeyboardButton("👤 حساب من", callback_data="me")],
+        ]
+    )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ensure_user(update.effective_user.id)
+    get_user(update.effective_user.id)
     await update.message.reply_text(
-        "سلام! متن را بفرستید تا به زبان انتخابی‌تان ترجمه و به صدا تبدیل شود.\n\n"
-        "/language انتخاب زبان\n"
-        "/account مشاهده اعتبار و اشتراک\n"
-        "/buy خرید اشتراک"
+        "سلام 👋\nمتن خودتان را بفرستید، زبان مقصد را انتخاب کنید و صدای ترجمه‌شده را بگیرید.\n"
+        "🎁 برای تست، یک جمله‌ی کوتاه را رایگان بفرستید.\n"
+        f"پشتیبانی: {SUPPORT_ID}",
+        reply_markup=main_menu(),
     )
 
 
-async def choose_language(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    buttons = [
-        InlineKeyboardButton(name, callback_data=f"lang:{code}")
-        for code, name in LANGUAGES.items()
+async def show_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    rows = [
+        [InlineKeyboardButton(f"{p['title']} | {p['credits']} اعتبار | {p['price']:,} تومان", callback_data=f"buy:{k}")]
+        for k, p in PLANS.items()
     ]
-    keyboard = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    await update.message.reply_text(
-        "زبان مقصد را انتخاب کنید:",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-    )
+    await q.message.reply_text("یکی از پلن‌ها را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(rows))
 
 
-async def language_selected(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-):
-    query = update.callback_query
-    await query.answer()
-
-    code = query.data.split(":", 1)[1]
-    if code not in LANGUAGES:
-        await query.edit_message_text("زبان انتخاب‌شده معتبر نیست.")
-        return
-
-    ensure_user(query.from_user.id)
-    with db() as con:
-        con.execute(
-            "UPDATE users SET language = ? WHERE user_id = ?",
-            (code, query.from_user.id),
-        )
-
-    await query.edit_message_text(
-        f"زبان مقصد روی «{LANGUAGES[code]}» تنظیم شد."
-    )
-
-
-async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = get_user(update.effective_user.id)
-
-    if is_subscription_active(user):
-        expiry = datetime.fromisoformat(user["expires_at"]).strftime("%Y-%m-%d")
-        message = (
-            f"اعتبار باقی‌مانده: {user['credits']}\n"
-            f"اعتبار تا تاریخ {expiry} معتبر است.\n"
-            f"زبان مقصد: {LANGUAGES.get(user['language'], 'انگلیسی')}"
-        )
-    else:
-        message = (
-            "اعتبار کافی یا اشتراک فعال ندارید.\n"
-            "برای خرید اشتراک /buy را بزنید."
-        )
-
-    await update.message.reply_text(message)
+async def show_me(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    u = get_user(q.from_user.id)
+    msg = f"🎁 استفاده‌ی رایگان باقی‌مانده: {u['free_left']}\n💰 اعتبار: {u['credits']}"
+    if u["credits"] > 0:
+        msg += f"\n📅 انقضا: {fmt_date(u['expires'])}"
+    await q.message.reply_text(msg)
 
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"اشتراک یک‌ماهه: {PLAN_CREDITS} اعتبار — {PLAN_PRICE}\n\n"
-        f"شماره کارت: {CARD_NUMBER}\n"
+    q = update.callback_query
+    await q.answer()
+    plan_key = q.data.split(":")[1]
+    plan = PLANS.get(plan_key)
+    if not plan:
+        return
+    cur = db.execute(
+        "INSERT INTO payments(user_id, plan, created) VALUES(?,?,?)",
+        (q.from_user.id, plan_key, int(time.time())),
+    )
+    db.commit()
+    context.user_data["receipt_for"] = cur.lastrowid
+    await q.message.reply_text(
+        f"🧾 {plan['title']} ({plan['credits']} اعتبار)\n"
+        f"مبلغ: {plan['price']:,} تومان\n\n"
+        f"💳 شماره کارت:\n{CARD_NUMBER}\n"
         f"به نام: {CARD_OWNER}\n"
-        f"بانک: {BANK_NAME}\n\n"
-        "پس از کارت‌به‌کارت، تصویر رسید و آیدی عددی تلگرام خود را "
-        f"برای ادمین بفرستید: {SUPPORT}\n"
-        "پس از بررسی رسید، ادمین اشتراک را فعال می‌کند."
+        f"بانک: {CARD_BANK}\n\n"
+        "بعد از واریز، «عکس رسید» را همین‌جا بفرستید تا بعد از تأیید، اشتراک شما فعال شود."
     )
 
 
-async def translate_text(text: str, language: str) -> str:
-    language_name = LANGUAGES[language]
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            OPENAI_CHAT_URL,
-            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-            json={
-                "model": "gpt-4o-mini",
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            f"Translate the user's text into {language_name}. "
-                            "Return only the translation, with no explanation."
-                        ),
-                    },
-                    {"role": "user", "content": text},
-                ],
-            },
-        )
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"].strip()
-
-
-async def text_to_speech(text: str) -> bytes:
-    async with httpx.AsyncClient(timeout=120) as client:
-        response = await client.post(
-            OPENAI_TTS_URL,
-            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-            json={
-                "model": "gpt-4o-mini-tts",
-                "voice": "alloy",
-                "input": text,
-                "response_format": "opus",
-            },
-        )
-        response.raise_for_status()
-        return response.content
-
-
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user = get_user(user_id)
-
-    if not is_subscription_active(user) or user["credits"] <= 0:
-        await update.message.reply_text(
-            "اعتبار کافی یا اشتراک فعال ندارید.\n"
-            "برای خرید اشتراک /buy را بزنید."
-        )
+async def receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pid = context.user_data.get("receipt_for")
+    if not pid:
+        await update.message.reply_text("اول از منوی «خرید اشتراک» یک پلن انتخاب کنید.")
         return
-
-    text = update.message.text.strip()
-    if not text:
+    row = db.execute("SELECT plan, status FROM payments WHERE id=?", (pid,)).fetchone()
+    if not row or row[1] != "pending":
+        await update.message.reply_text("این سفارش دیگر فعال نیست. دوباره پلن را انتخاب کنید.")
         return
-
-    if len(text) > 3000:
-        await update.message.reply_text("حداکثر طول متن ۳۰۰۰ کاراکتر است.")
-        return
-
-    await update.message.reply_text("در حال ترجمه و ساخت صدا…")
-
-    try:
-        translated = await translate_text(text, user["language"])
-        audio = await text_to_speech(translated)
-    except Exception:
-        await update.message.reply_text(
-            "در پردازش متن خطایی رخ داد. لطفاً دوباره تلاش کنید."
-        )
-        return
-
-    if not consume_credit(user_id):
-        await update.message.reply_text(
-            "اعتبار شما تمام شده یا اشتراک منقضی شده است. برای خرید /buy را بزنید."
-        )
-        return
-
-    await update.message.reply_text(
-        f"ترجمه به {LANGUAGES[user['language']]}:\n{translated}"
+    user = update.effective_user
+    plan = PLANS[row[0]]
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("✅ تأیید", callback_data=f"ok:{pid}"),
+            InlineKeyboardButton("❌ رد", callback_data=f"no:{pid}"),
+        ]]
     )
-    await update.message.reply_voice(voice=audio)
-
-
-async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        await update.message.reply_text("شما اجازه اجرای این دستور را ندارید.")
-        return
-
-    try:
-        user_id = int(context.args[0])
-    except (IndexError, ValueError):
-        await update.message.reply_text("روش استفاده: /approve آیدی_عددی_کاربر")
-        return
-
-    ensure_user(user_id)
-    user = get_user(user_id)
-
-    current_expiry = user["expires_at"]
-    base = now_utc()
-
-    if current_expiry:
-        old_expiry = datetime.fromisoformat(current_expiry)
-        if old_expiry > base:
-            base = old_expiry
-
-    new_expiry = base + timedelta(days=PLAN_DAYS)
-
-    with db() as con:
-        con.execute(
-            "UPDATE users SET credits = credits + ?, expires_at = ? WHERE user_id = ?",
-            (PLAN_CREDITS, new_expiry.isoformat(), user_id),
-        )
-
-    await update.message.reply_text(
-        f"اشتراک کاربر {user_id} فعال شد: "
-        f"{PLAN_CREDITS} اعتبار، تا {new_expiry:%Y-%m-%d}."
+    caption = (
+        f"سفارش #{pid}\nکاربر: {user.full_name} (@{user.username})\nآیدی: {user.id}\n"
+        f"پلن: {plan['title']} | {plan['price']:,} تومان"
     )
+    await context.bot.send_photo(ADMIN_ID, update.message.photo[-1].file_id, caption=caption, reply_markup=kb)
+    context.user_data.pop("receipt_for", None)
+    await update.message.reply_text("✅ رسید ارسال شد. بعد از بررسی، نتیجه به شما اعلام می‌شود.")
 
-    try:
+
+async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID:
+        await q.answer("اجازه ندارید.", show_alert=True)
+        return
+    await q.answer()
+    action, pid = q.data.split(":")
+    row = db.execute("SELECT user_id, plan, status FROM payments WHERE id=?", (int(pid),)).fetchone()
+    if not row or row[2] != "pending":
+        await q.edit_message_caption("این سفارش قبلاً بررسی شده است.")
+        return
+    uid, plan_key, _ = row
+    plan = PLANS[plan_key]
+    if action == "ok":
+        u = get_user(uid)
+        start_ts = max(int(time.time()), u["expires"])
+        new_exp = start_ts + plan["days"] * 86400
+        new_credits = u["credits"] + plan["credits"]
+        db.execute("UPDATE users SET credits=?, expires=? WHERE user_id=?", (new_credits, new_exp, uid))
+        db.execute("UPDATE payments SET status='approved' WHERE id=?", (int(pid),))
+        db.commit()
         await context.bot.send_message(
-            user_id,
-            f"پرداخت شما تأیید شد و {PLAN_CREDITS} اعتبار به حسابتان اضافه شد.",
+            uid, f"🎉 پرداخت تأیید شد.\n💰 اعتبار: {new_credits}\n📅 انقضا: {fmt_date(new_exp)}"
         )
-    except Exception:
+        await q.edit_message_caption(q.message.caption + "\n\n✅ تأیید شد")
+    else:
+        db.execute("UPDATE payments SET status='rejected' WHERE id=?", (int(pid),))
+        db.commit()
+        await context.bot.send_message(uid, f"❌ پرداخت تأیید نشد. در صورت اشتباه با {SUPPORT_ID} در تماس باشید.")
+        await q.edit_message_caption(q.message.caption + "\n\n❌ رد شد")
+
+
+# ───────────── تولید صدا ─────────────
+async def got_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    if len(text) > MAX_CHARS:
+        await update.message.reply_text(f"متن خیلی طولانی است (حداکثر {MAX_CHARS} کاراکتر).")
+        return
+    context.user_data["text"] = text
+    rows, row = [], []
+    for code, name in LANGS.items():
+        row.append(InlineKeyboardButton(name, callback_data=f"lang:{code}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    await update.message.reply_text("زبان مقصد را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def choose_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    text = context.user_data.get("text")
+    if not text:
+        await q.message.reply_text("اول متن را بفرستید.")
+        return
+    lang = q.data.split(":", 1)[1]
+    uid = q.from_user.id
+    u = get_user(uid)
+    cost = math.ceil(len(text) / CHARS_PER_CREDIT)
+
+    use_free = False
+    if u["credits"] >= cost:
         pass
+    elif u["free_left"] > 0:
+        if not is_one_sentence(text):
+            await q.message.reply_text(
+                f"🎁 استفاده‌ی رایگان فقط برای «یک جمله» (حداکثر {FREE_MAX_CHARS} کاراکتر) است.\n"
+                "برای متن بلندتر اشتراک تهیه کنید.",
+                reply_markup=main_menu(),
+            )
+            return
+        use_free = True
+    else:
+        await q.message.reply_text("اعتبار شما کافی نیست. از منوی «خرید اشتراک» اقدام کنید.", reply_markup=main_menu())
+        return
+
+    wait = await q.message.reply_text("⏳ در حال ترجمه و ساخت صدا...")
+    try:
+        translated = await asyncio.to_thread(translate_sync, text, lang)
+        audio = await asyncio.to_thread(tts_sync, translated)
+    except Exception:
+        logging.exception("generation failed")
+        await wait.edit_text("خطا در ساخت صدا. اعتبار شما کم نشد، دوباره تلاش کنید.")
+        return
+
+    if use_free:
+        db.execute("UPDATE users SET free_left=free_left-1 WHERE user_id=?", (uid,))
+    else:
+        db.execute("UPDATE users SET credits=credits-? WHERE user_id=?", (cost, uid))
+    db.commit()
+
+    bio = io.BytesIO(audio)
+    bio.name = "voice.mp3"
+    await q.message.reply_audio(bio, caption=translated[:1000])
+    await wait.delete()
+    context.user_data.pop("text", None)
+    if use_free:
+        await q.message.reply_text(
+            "✅ تست رایگان شما تمام شد.\n"
+            "برای ادامه و ترجمه‌ی متن‌های بلندتر، اشتراک تهیه کنید 👇",
+            reply_markup=main_menu(),
+        )
+
+
+# ───────────── دستور ادمین ─────────────
+async def add_credit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/add USER_ID CREDITS DAYS  — شارژ دستی"""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        uid, credits, days = map(int, context.args)
+    except ValueError:
+        await update.message.reply_text("فرمت: /add USER_ID CREDITS DAYS")
+        return
+    u = get_user(uid)
+    exp = max(int(time.time()), u["expires"]) + days * 86400
+    db.execute("UPDATE users SET credits=?, expires=? WHERE user_id=?", (u["credits"] + credits, exp, uid))
+    db.commit()
+    await update.message.reply_text("انجام شد ✅")
+
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/stats — آمار فروش و کاربران (فقط ادمین)"""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    now = int(time.time())
+    total_users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    active = db.execute("SELECT COUNT(*) FROM users WHERE expires>? AND credits>0", (now,)).fetchone()[0]
+    approved = db.execute("SELECT plan, COUNT(*) FROM payments WHERE status='approved' GROUP BY plan").fetchall()
+    pending = db.execute("SELECT COUNT(*) FROM payments WHERE status='pending'").fetchone()[0]
+    income = sum(PLANS[p]["price"] * c for p, c in approved if p in PLANS)
+    month_start = now - 30 * 86400
+    month_rows = db.execute(
+        "SELECT plan, COUNT(*) FROM payments WHERE status='approved' AND created>? GROUP BY plan", (month_start,)
+    ).fetchall()
+    month_income = sum(PLANS[p]["price"] * c for p, c in month_rows if p in PLANS)
+    await update.message.reply_text(
+        "📊 آمار ربات\n"
+        f"👥 کل کاربران: {total_users}\n"
+        f"✅ اشتراک فعال: {active}\n"
+        f"🕓 سفارش در انتظار: {pending}\n"
+        f"🛒 فروش موفق: {sum(c for _, c in approved)}\n"
+        f"💵 کل درآمد: {income:,} تومان\n"
+        f"📅 درآمد ۳۰ روز اخیر: {month_income:,} تومان"
+    )
+
+
+async def active_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/users — لیست مشتری‌های دارای اشتراک فعال (فقط ادمین)"""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    rows = db.execute(
+        "SELECT user_id, credits, expires FROM users WHERE expires>? AND credits>0 ORDER BY expires",
+        (int(time.time()),),
+    ).fetchall()
+    if not rows:
+        await update.message.reply_text("فعلاً مشتری فعالی نیست.")
+        return
+    lines = [f"{uid} | اعتبار: {c} | انقضا: {fmt_date(e)}" for uid, c, e in rows[:50]]
+    await update.message.reply_text("👥 مشتری‌های فعال:\n" + "\n".join(lines))
 
 
 def main():
-    init_db()
-
     app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("users", active_users))
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("language", choose_language))
-    app.add_handler(CommandHandler("account", account))
-    app.add_handler(CommandHandler("buy", buy))
-    app.add_handler(CommandHandler("approve", approve))
-    app.add_handler(CallbackQueryHandler(language_selected, pattern=r"^lang:"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-
+    app.add_handler(CommandHandler("add", add_credit))
+    app.add_handler(CallbackQueryHandler(show_plans, pattern="^plans$"))
+    app.add_handler(CallbackQueryHandler(show_me, pattern="^me$"))
+    app.add_handler(CallbackQueryHandler(buy, pattern="^buy:"))
+    app.add_handler(CallbackQueryHandler(admin_decision, pattern="^(ok|no):"))
+    app.add_handler(CallbackQueryHandler(choose_lang, pattern="^lang:"))
+    app.add_handler(MessageHandler(filters.PHOTO, receipt))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, got_text))
     app.run_polling()
 
 
