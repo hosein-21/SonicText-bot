@@ -40,6 +40,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 FISH_API_KEY = os.getenv("FISH_API_KEY", "")
 FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "")
+FISH_MODEL = "s2.1-pro"  # مدل پولی با قیمت مشخص؛ برای تست رایگان: s2.1-pro-free
 
 CARD_NUMBER = "6277601150100392"
 CARD_OWNER = "حسین حسینی"
@@ -117,7 +118,7 @@ def tts_sync(text: str) -> bytes:
     # مستندات Fish.audio را برای نسخه‌ی API چک کنید؛ ساختار ممکن است تغییر کند.
     r = requests.post(
         "https://api.fish.audio/v1/tts",
-        headers={"Authorization": f"Bearer {FISH_API_KEY}"},
+        headers={"Authorization": f"Bearer {FISH_API_KEY}", "model": FISH_MODEL},
         json={"text": text, "reference_id": FISH_VOICE_ID, "format": "mp3"},
         timeout=120,
     )
