@@ -10,7 +10,7 @@
     export ADMIN_ID="آیدی عددی تلگرام شما"   # از @userinfobot بگیرید
     export FISH_API_KEY="کلید Fish.audio"
     export FISH_VOICE_ID="آیدی صدای کلون‌شده"
-    python dosteman_bot.py
+    python bot.py
 """
 import asyncio
 import io
