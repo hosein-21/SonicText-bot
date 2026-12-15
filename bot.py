@@ -169,11 +169,12 @@ async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"اعتبار تا تاریخ {expiry} معتبر است.\n"
             f"زبان مقصد: {LANGUAGES.get(user['language'], 'انگلیسی')}"
         )
-    else:
-        message = (
-            "اشتراک فعالی ندارید یا اشتراک شما منقضی شده است.\n"
-            "برای خرید اشتراک /buy را بزنید."
-        )
+    
+   else:
+    message = "اعتبار کافی یا اشتراک فعال ندارید.\nبرای خرید اشتراک /buy را بزنید."
+  
+        
+        
     await update.message.reply_text(message)
 
 
