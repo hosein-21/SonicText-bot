@@ -20,7 +20,7 @@ from telegram.ext import (
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])  # آیدی عددی تلگرام ادمین
+ADMIN_ID = int(os.environ["ADMIN_ID"])
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
 PLAN_CREDITS = 150
@@ -94,7 +94,6 @@ def is_subscription_active(user) -> bool:
 
 
 def consume_credit(user_id: int) -> bool:
-    """اعتبار را اتمیک کم می‌کند تا اعتبار منفی نشود."""
     with db() as con:
         row = con.execute(
             "SELECT credits, expires_at FROM users WHERE user_id = ?",
@@ -162,6 +161,7 @@ async def language_selected(
 
 async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = get_user(update.effective_user.id)
+
     if is_subscription_active(user):
         expiry = datetime.fromisoformat(user["expires_at"]).strftime("%Y-%m-%d")
         message = (
@@ -169,12 +169,12 @@ async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"اعتبار تا تاریخ {expiry} معتبر است.\n"
             f"زبان مقصد: {LANGUAGES.get(user['language'], 'انگلیسی')}"
         )
-    
-   else:
-    message = "اعتبار کافی یا اشتراک فعال ندارید.\nبرای خرید اشتراک /buy را بزنید."
-  
-        
-        
+    else:
+        message = (
+            "اعتبار کافی یا اشتراک فعال ندارید.\n"
+            "برای خرید اشتراک /buy را بزنید."
+        )
+
     await update.message.reply_text(message)
 
 
@@ -237,12 +237,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not is_subscription_active(user) or user["credits"] <= 0:
         await update.message.reply_text(
-            "اعتبار کافی یا اشتراک فعال ندارید )
+            "اعتبار کافی یا اشتراک فعال ندارید.\n"
+            "برای خرید اشتراک /buy را بزنید."
+        )
         return
 
     text = update.message.text.strip()
     if not text:
         return
+
     if len(text) > 3000:
         await update.message.reply_text("حداکثر طول متن ۳۰۰۰ کاراکتر است.")
         return
@@ -258,7 +261,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # اعتبار فقط پس از موفقیت ترجمه و ساخت صدا کم می‌شود.
     if not consume_credit(user_id):
         await update.message.reply_text(
             "اعتبار شما تمام شده یا اشتراک منقضی شده است. برای خرید /buy را بزنید."
