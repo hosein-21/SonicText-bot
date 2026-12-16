@@ -3,14 +3,14 @@
 ربات دوستمن: ترجمه + تبدیل متن به صدا با اشتراک (کارت به کارت)
 
 نصب:
-    pip install "python-telegram-bot>=20" requests deep-translator
+    pip install -r requirements.txt
 
 اجرا:
     export BOT_TOKEN="توکن ربات"
     export ADMIN_ID="آیدی عددی تلگرام شما"   # از @userinfobot بگیرید
     export FISH_API_KEY="کلید Fish.audio"
     export FISH_VOICE_ID="آیدی صدای کلون‌شده"
-    python dosteman_bot.py
+    python bot.py
 """
 import asyncio
 import io
@@ -20,7 +20,9 @@ import os
 import re
 import sqlite3
 import time
+from datetime import time as datetime_time
 
+import feedparser
 import requests
 from deep_translator import GoogleTranslator
 from dotenv import load_dotenv
@@ -42,6 +44,16 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 FISH_API_KEY = os.getenv("FISH_API_KEY", "")
 FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "")
+CHANNEL_ID = os.getenv("CHANNEL_ID", "")
+CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "")
+RSS_URL = os.getenv("RSS_URL", "")
+RSS_INTERVAL_MINUTES = int(os.getenv("RSS_INTERVAL_MINUTES", "360"))
+RSS_AUTO_TRANSLATE_TO = os.getenv("RSS_AUTO_TRANSLATE_TO", "")
+RSS_MAX_PER_RUN = int(os.getenv("RSS_MAX_PER_RUN", "3"))
+AUDIO_SUB_PRICE = int(os.getenv("AUDIO_SUB_PRICE", "99000"))
+AUDIO_SUB_3_MONTH_PRICE = int(os.getenv("AUDIO_SUB_3_MONTH_PRICE", "269000"))
+AUDIO_SUB_YEAR_PRICE = int(os.getenv("AUDIO_SUB_YEAR_PRICE", "949000"))
+ENTERPRISE_PLAN_PRICE = int(os.getenv("ENTERPRISE_PLAN_PRICE", "490000"))
 FISH_MODEL = "s2.1-pro"  # مدل پولی با قیمت مشخص؛ برای تست رایگان: s2.1-pro-free
 
 CARD_NUMBER = "6277601150100392"
@@ -57,6 +69,34 @@ MAX_CHARS = 1000         # حداکثر طول هر متن
 PLANS = {
     "m1": {"title": "اشتراک یک‌ماهه", "credits": 150, "price": 250_000, "days": 30},
     # برای افزودن پلن‌های ۳ ماهه و ۱۲ ماهه، همین‌جا اضافه کنید.
+}
+
+AUDIO_SUB_PLANS = {
+    "audio_sub_m1": {
+        "title": "اشتراک کانال صوتی — ماهانه",
+        "price": AUDIO_SUB_PRICE,
+        "days": 30,
+    },
+    "audio_sub_m3": {
+        "title": "اشتراک کانال صوتی — سه‌ماهه (حدود ۱۰٪ تخفیف)",
+        "price": AUDIO_SUB_3_MONTH_PRICE,
+        "days": 90,
+    },
+    "audio_sub_y1": {
+        "title": "اشتراک کانال صوتی — سالانه (حدود ۲۰٪ تخفیف)",
+        "price": AUDIO_SUB_YEAR_PRICE,
+        "days": 365,
+    },
+}
+ENTERPRISE_PLAN = {
+    "title": "پلن سازمانی — راه‌اندازی ربات",
+    "price": ENTERPRISE_PLAN_PRICE,
+}
+PAYMENT_PRICES = {
+    **{key: plan["price"] for key, plan in PLANS.items()},
+    **{key: plan["price"] for key, plan in AUDIO_SUB_PLANS.items()},
+    "audio_sub": AUDIO_SUB_PRICE,
+    "enterprise": ENTERPRISE_PLAN_PRICE,
 }
 
 LANGS = {
@@ -82,9 +122,131 @@ CREATE TABLE IF NOT EXISTS payments(
     status TEXT DEFAULT 'pending',
     created INTEGER
 );
+CREATE TABLE IF NOT EXISTS audio_subscriptions(
+    user_id INTEGER PRIMARY KEY,
+    expires INTEGER DEFAULT 0,
+    auto_daily INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS rss_seen(
+    entry_id TEXT PRIMARY KEY,
+    seen_at INTEGER
+);
 """
 )
 db.commit()
+
+
+def fetch_rss_sync():
+    response = requests.get(RSS_URL, timeout=30)
+    response.raise_for_status()
+    return feedparser.parse(response.content)
+
+
+async def rss_job(context: ContextTypes.DEFAULT_TYPE):
+    """هر چند دقیقه یک‌بار فید RSS را چک می‌کند و خبرهای جدید را در کانال می‌گذارد."""
+    try:
+        feed = await asyncio.to_thread(fetch_rss_sync)
+    except Exception:
+        logging.exception("RSS fetch or parse failed")
+        return
+
+    new_count = 0
+    for entry in feed.entries:
+        entry_id = entry.get("id") or entry.get("link")
+        if not entry_id:
+            continue
+        if db.execute("SELECT 1 FROM rss_seen WHERE entry_id=?", (entry_id,)).fetchone():
+            continue
+
+        title = entry.get("title", "بدون عنوان")
+        summary = entry.get("summary", "")[:600]
+        link = entry.get("link", "")
+        text = f"📰 {title}\n\n{summary}"
+        if link:
+            text += f"\n\n🔗 {link}"
+
+        if RSS_AUTO_TRANSLATE_TO:
+            try:
+                text = await asyncio.to_thread(translate_sync, text, RSS_AUTO_TRANSLATE_TO)
+            except Exception:
+                logging.exception("RSS translation failed for %s", entry_id)
+                continue
+
+        try:
+            await context.bot.send_message(CHANNEL_ID, text, disable_web_page_preview=True)
+            db.execute(
+                "INSERT INTO rss_seen(entry_id, seen_at) VALUES(?,?)",
+                (entry_id, int(time.time())),
+            )
+            db.commit()
+            new_count += 1
+        except Exception:
+            logging.exception("Failed to post RSS entry %s", entry_id)
+
+        if new_count >= RSS_MAX_PER_RUN:
+            break
+
+    if new_count:
+        logging.info("RSS: %d new entries posted", new_count)
+
+
+async def daily_audio_job(context: ContextTypes.DEFAULT_TYPE):
+    """هر روز برای مشترکین فعال، از خبرهای تازه فایل صوتی می‌فرستد."""
+    now = int(time.time())
+    subs = db.execute(
+        "SELECT user_id FROM audio_subscriptions WHERE expires>? AND auto_daily=1",
+        (now,),
+    ).fetchall()
+    if not subs:
+        return
+
+    seen_ids = {
+        row[0]
+        for row in db.execute(
+            "SELECT entry_id FROM rss_seen ORDER BY seen_at DESC LIMIT 5"
+        ).fetchall()
+    }
+    if not seen_ids:
+        return
+
+    try:
+        feed = await asyncio.to_thread(fetch_rss_sync)
+    except Exception:
+        logging.exception("Daily audio RSS fetch failed")
+        return
+
+    articles = []
+    for entry in feed.entries:
+        entry_id = entry.get("id") or entry.get("link")
+        if entry_id in seen_ids:
+            title = entry.get("title", "بدون عنوان")
+            summary = entry.get("summary", "")[:600]
+            articles.append(f"📰 {title}\n{summary}")
+        if len(articles) == 5:
+            break
+    if not articles:
+        logging.warning("Daily audio skipped: no recent RSS entries were found")
+        return
+
+    news_text = "خلاصه‌ی اخبار تازه:\n\n" + "\n\n".join(articles)
+    try:
+        if RSS_AUTO_TRANSLATE_TO:
+            news_text = await asyncio.to_thread(
+                translate_sync, news_text, RSS_AUTO_TRANSLATE_TO
+            )
+        audio = await asyncio.to_thread(tts_sync, news_text)
+    except Exception:
+        logging.exception("Daily audio generation failed")
+        return
+
+    filename = f"news_{fmt_date(now)}.mp3"
+    for (uid,) in subs:
+        bio = io.BytesIO(audio)
+        bio.name = filename
+        try:
+            await context.bot.send_audio(uid, bio, caption="🎧 خلاصه‌ی خبری روز")
+        except Exception:
+            logging.exception("Failed to send daily audio to %s", uid)
 
 
 def get_user(uid: int):
@@ -130,12 +292,21 @@ def tts_sync(text: str) -> bytes:
 
 # ───────────── دستورات کاربر ─────────────
 def main_menu():
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("💎 خرید اشتراک", callback_data="plans")],
-            [InlineKeyboardButton("👤 حساب من", callback_data="me")],
-        ]
-    )
+    rows = [
+        [InlineKeyboardButton("💎 خرید اشتراک", callback_data="plans")],
+        [InlineKeyboardButton("🎧 اشتراک کانال صوتی", callback_data="audio_sub")],
+        [InlineKeyboardButton("👤 حساب من", callback_data="me")],
+    ]
+    if CHANNEL_USERNAME:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "📢 کانال خبری",
+                    url=f"https://t.me/{CHANNEL_USERNAME.lstrip('@')}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -166,6 +337,116 @@ async def show_me(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if u["credits"] > 0:
         msg += f"\n📅 انقضا: {fmt_date(u['expires'])}"
     await q.message.reply_text(msg)
+
+
+async def audio_sub_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    row = db.execute(
+        "SELECT expires, auto_daily FROM audio_subscriptions WHERE user_id=?", (uid,)
+    ).fetchone()
+
+    active = bool(row and row[0] > time.time())
+    status = f"✅ فعال تا {fmt_date(row[0])}" if active else "❌ فعال نیست"
+    auto = ""
+    if active:
+        auto = "🔔 دریافت خودکار روزانه: روشن" if row[1] else "🔕 دریافت خودکار روزانه: خاموش"
+
+    rows = []
+    if active:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🔕 خاموش کردن" if row[1] else "🔔 روشن کردن",
+                    callback_data="audio_toggle",
+                )
+            ]
+        )
+    for plan_key, plan in AUDIO_SUB_PLANS.items():
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"💳 {plan['title'].split('—')[-1].strip()} "
+                    f"({plan['price']:,} تومان)",
+                    callback_data=f"audio_buy:{plan_key}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"🏢 راه‌اندازی ربات سازمانی ({ENTERPRISE_PLAN_PRICE:,} تومان/ماه)",
+                callback_data="enterprise_buy",
+            )
+        ]
+    )
+    await q.message.reply_text(
+        "🎧 اشتراک کانال صوتی\n\n"
+        f"وضعیت: {status}\n{auto}\n\n"
+        "با این اشتراک، هر روز یک فایل صوتی از مهم‌ترین خبرهای کانال "
+        "به‌صورت خودکار در چت خصوصی برایتان ارسال می‌شود.\n\n"
+        "برای راه‌اندازی سازمانی با RSS سفارشی و TTS اختصاصی، پلن سازمانی را انتخاب کنید.",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def audio_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    plan_key = q.data.partition(":")[2] or "audio_sub_m1"
+    plan = AUDIO_SUB_PLANS.get(plan_key)
+    if not plan:
+        await q.edit_message_text("پلن انتخاب‌شده معتبر نیست.")
+        return
+    cur = db.execute(
+        "INSERT INTO payments(user_id, plan, created) VALUES(?,?,?)",
+        (q.from_user.id, plan_key, int(time.time())),
+    )
+    db.commit()
+    context.user_data["receipt_for"] = cur.lastrowid
+    await q.message.reply_text(
+        f"🎧 {plan['title']} — {plan['price']:,} تومان\n\n"
+        f"💳 شماره کارت:\n{CARD_NUMBER}\nبه نام: {CARD_OWNER}\nبانک: {CARD_BANK}\n\n"
+        "بعد از واریز، عکس رسید را بفرستید."
+    )
+
+
+async def enterprise_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    cur = db.execute(
+        "INSERT INTO payments(user_id, plan, created) VALUES(?,?,?)",
+        (q.from_user.id, "enterprise", int(time.time())),
+    )
+    db.commit()
+    context.user_data["receipt_for"] = cur.lastrowid
+    await q.message.reply_text(
+        f"🏢 {ENTERPRISE_PLAN['title']}\n"
+        f"RSS سفارشی + صدای TTS اختصاصی — {ENTERPRISE_PLAN_PRICE:,} تومان / ماه\n\n"
+        f"💳 شماره کارت:\n{CARD_NUMBER}\nبه نام: {CARD_OWNER}\nبانک: {CARD_BANK}\n\n"
+        "پس از پرداخت، عکس رسید را بفرستید. پس از تأیید، برای راه‌اندازی ربات و تنظیم فید و صدا با شما هماهنگ می‌کنیم."
+    )
+
+
+async def audio_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    row = db.execute(
+        "SELECT expires, auto_daily FROM audio_subscriptions WHERE user_id=?", (uid,)
+    ).fetchone()
+    if not row or row[0] <= time.time():
+        await q.answer("اشتراک فعالی ندارید.", show_alert=True)
+        return
+    await q.answer()
+    new_val = 0 if row[1] else 1
+    db.execute(
+        "UPDATE audio_subscriptions SET auto_daily=? WHERE user_id=?", (new_val, uid)
+    )
+    db.commit()
+    await q.edit_message_text(
+        "✅ دریافت خودکار روزانه روشن شد." if new_val else "🔕 دریافت خودکار روزانه خاموش شد."
+    )
 
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -201,7 +482,20 @@ async def receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("این سفارش دیگر فعال نیست. دوباره پلن را انتخاب کنید.")
         return
     user = update.effective_user
-    plan = PLANS[row[0]]
+    if row[0] == "audio_sub":
+        plan_title = AUDIO_SUB_PLANS["audio_sub_m1"]["title"]
+        plan_price = AUDIO_SUB_PRICE
+    elif row[0] in AUDIO_SUB_PLANS:
+        audio_plan = AUDIO_SUB_PLANS[row[0]]
+        plan_title = audio_plan["title"]
+        plan_price = audio_plan["price"]
+    elif row[0] == "enterprise":
+        plan_title = ENTERPRISE_PLAN["title"]
+        plan_price = ENTERPRISE_PLAN_PRICE
+    else:
+        plan = PLANS[row[0]]
+        plan_title = f"{plan['title']} | {plan['credits']} اعتبار"
+        plan_price = plan["price"]
     kb = InlineKeyboardMarkup(
         [[
             InlineKeyboardButton("✅ تأیید", callback_data=f"ok:{pid}"),
@@ -210,7 +504,7 @@ async def receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     caption = (
         f"سفارش #{pid}\nکاربر: {user.full_name} (@{user.username})\nآیدی: {user.id}\n"
-        f"پلن: {plan['title']} | {plan['price']:,} تومان"
+        f"پلن: {plan_title} | {plan_price:,} تومان"
     )
     await context.bot.send_photo(ADMIN_ID, update.message.photo[-1].file_id, caption=caption, reply_markup=kb)
     context.user_data.pop("receipt_for", None)
@@ -229,8 +523,42 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_caption("این سفارش قبلاً بررسی شده است.")
         return
     uid, plan_key, _ = row
-    plan = PLANS[plan_key]
+    if action == "ok" and (plan_key == "audio_sub" or plan_key in AUDIO_SUB_PLANS):
+        audio_plan = AUDIO_SUB_PLANS.get(
+            plan_key, AUDIO_SUB_PLANS["audio_sub_m1"]
+        )
+        row2 = db.execute(
+            "SELECT expires FROM audio_subscriptions WHERE user_id=?", (uid,)
+        ).fetchone()
+        base = max(int(time.time()), row2[0] if row2 else 0)
+        new_exp = base + audio_plan["days"] * 86400
+        db.execute(
+            "INSERT INTO audio_subscriptions(user_id, expires, auto_daily) VALUES(?,?,1) "
+            "ON CONFLICT(user_id) DO UPDATE SET expires=?, auto_daily=1",
+            (uid, new_exp, new_exp),
+        )
+        db.execute("UPDATE payments SET status='approved' WHERE id=?", (int(pid),))
+        db.commit()
+        await context.bot.send_message(
+            uid,
+            f"🎧 {audio_plan['title']} فعال شد!\n📅 انقضا: {fmt_date(new_exp)}",
+        )
+        await q.edit_message_caption(q.message.caption + "\n\n✅ تأیید شد")
+        return
+
+    if action == "ok" and plan_key == "enterprise":
+        db.execute("UPDATE payments SET status='approved' WHERE id=?", (int(pid),))
+        db.commit()
+        await context.bot.send_message(
+            uid,
+            "✅ پرداخت پلن سازمانی تأیید شد.\n"
+            f"برای راه‌اندازی ربات و هماهنگی RSS و صدای اختصاصی با {SUPPORT_ID} در تماس باشید.",
+        )
+        await q.edit_message_caption(q.message.caption + "\n\n✅ تأیید شد")
+        return
+
     if action == "ok":
+        plan = PLANS[plan_key]
         u = get_user(uid)
         start_ts = max(int(time.time()), u["expires"])
         new_exp = start_ts + plan["days"] * 86400
@@ -349,12 +677,14 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active = db.execute("SELECT COUNT(*) FROM users WHERE expires>? AND credits>0", (now,)).fetchone()[0]
     approved = db.execute("SELECT plan, COUNT(*) FROM payments WHERE status='approved' GROUP BY plan").fetchall()
     pending = db.execute("SELECT COUNT(*) FROM payments WHERE status='pending'").fetchone()[0]
-    income = sum(PLANS[p]["price"] * c for p, c in approved if p in PLANS)
+    income = sum(PAYMENT_PRICES.get(plan_key, 0) * count for plan_key, count in approved)
     month_start = now - 30 * 86400
     month_rows = db.execute(
         "SELECT plan, COUNT(*) FROM payments WHERE status='approved' AND created>? GROUP BY plan", (month_start,)
     ).fetchall()
-    month_income = sum(PLANS[p]["price"] * c for p, c in month_rows if p in PLANS)
+    month_income = sum(
+        PAYMENT_PRICES.get(plan_key, 0) * count for plan_key, count in month_rows
+    )
     await update.message.reply_text(
         "📊 آمار ربات\n"
         f"👥 کل کاربران: {total_users}\n"
@@ -395,12 +725,32 @@ def main():
     if ADMIN_ID == 0:
         raise RuntimeError("ADMIN_ID تنظیم نشده است.")
     app = Application.builder().token(BOT_TOKEN).build()
+    if RSS_URL and CHANNEL_ID:
+        if RSS_INTERVAL_MINUTES <= 0 or RSS_MAX_PER_RUN <= 0:
+            raise RuntimeError("RSS_INTERVAL_MINUTES و RSS_MAX_PER_RUN باید بزرگ‌تر از صفر باشند.")
+        app.job_queue.run_repeating(
+            rss_job,
+            interval=RSS_INTERVAL_MINUTES * 60,
+            first=0,
+            name="rss",
+        )
+        app.job_queue.run_daily(
+            daily_audio_job,
+            time=datetime_time(hour=9, minute=0),
+            name="daily_audio_news",
+        )
+    elif RSS_URL or CHANNEL_ID:
+        logging.warning("RSS job disabled: set both RSS_URL and CHANNEL_ID.")
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("users", active_users))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("add", add_credit))
     app.add_handler(CallbackQueryHandler(show_plans, pattern="^plans$"))
     app.add_handler(CallbackQueryHandler(show_me, pattern="^me$"))
+    app.add_handler(CallbackQueryHandler(audio_sub_menu, pattern="^audio_sub$"))
+    app.add_handler(CallbackQueryHandler(audio_buy, pattern="^audio_buy(?::audio_sub_(m1|m3|y1))?$"))
+    app.add_handler(CallbackQueryHandler(enterprise_buy, pattern="^enterprise_buy$"))
+    app.add_handler(CallbackQueryHandler(audio_toggle, pattern="^audio_toggle$"))
     app.add_handler(CallbackQueryHandler(buy, pattern="^buy:"))
     app.add_handler(CallbackQueryHandler(admin_decision, pattern="^(ok|no):"))
     app.add_handler(CallbackQueryHandler(choose_lang, pattern="^lang:"))
