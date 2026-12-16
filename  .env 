@@ -1,0 +1,14 @@
+BOT_TOKEN=توکن_ربات_از_BotFather
+ADMIN_ID=آیدی_عددی_خودت
+FISH_API_KEY=کلید_فیش_آدیو
+FISH_VOICE_ID=آیدی_صدای_کلون_شده
+
+CHANNEL_ID=@ttsaudio1
+CHANNEL_USERNAME=ttsaudio1
+FORCE_JOIN=true
+
+RSS_URL=https://feeds.bbci.co.uk/persian/rss.xml
+RSS_INTERVAL_MINUTES=360
+RSS_MAX_PER_RUN=3
+
+AUDIO_SUB_PRICE=99000
