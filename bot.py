@@ -23,6 +23,7 @@ import time
 
 import requests
 from deep_translator import GoogleTranslator
+from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -34,6 +35,7 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO)
+load_dotenv()
 
 # ───────────── تنظیمات ─────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -380,6 +382,18 @@ async def active_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    required = {
+        "BOT_TOKEN": BOT_TOKEN,
+        "FISH_API_KEY": FISH_API_KEY,
+        "FISH_VOICE_ID": FISH_VOICE_ID,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
+    if missing:
+        raise RuntimeError("متغیرهای محیطی تنظیم‌نشده: " + ", ".join(missing))
+    if ADMIN_ID == 0:
+        raise RuntimeError("ADMIN_ID تنظیم نشده است.")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("users", active_users))
