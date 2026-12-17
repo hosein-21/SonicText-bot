@@ -50,7 +50,7 @@ CARD_BANK = "پست بانک"
 SUPPORT_ID = "@BotArchitect_d"
 
 FREE_USES = 1            # تعداد دفعات رایگان برای هر کاربر (یک جمله تست)
-FREE_MAX_CHARS = 150     # سقف طول «یک جمله» در پلن رایگان
+FREE_MAX_CHARS = 100     # سقف طول «یک جمله» در پلن رایگان
 CHARS_PER_CREDIT = 100   # هر ۱ اعتبار = چند کاراکتر (خودتان تغییر دهید)
 MAX_CHARS = 1000         # حداکثر طول هر متن
 
@@ -62,7 +62,7 @@ PLANS = {
 LANGS = {
     "en": "🇬🇧 انگلیسی", "ar": "🇸🇦 عربی", "tr": "🇹🇷 ترکی",
     "fr": "🇫🇷 فرانسوی", "de": "🇩🇪 آلمانی", "es": "🇪🇸 اسپانیایی",
-    "ru": "🇷🇺 روسی", "zh-CN": "🇨🇳 چینی", "hi": "🇮🇳 هندی", "it": "🇮🇹 ایتالیایی",
+    "fa": "🇮🇷 فارسی", "zh-CN": "🇨🇳 چینی", "hi": "🇮🇳 هندی", "it": "🇮🇹 ایتالیایی",
 }
 
 # ───────────── دیتابیس ─────────────
@@ -161,11 +161,14 @@ async def show_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_me(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    u = get_user(q.from_user.id)
-    msg = f"🎁 استفاده‌ی رایگان باقی‌مانده: {u['free_left']}\n💰 اعتبار: {u['credits']}"
-    if u["credits"] > 0:
-        msg += f"\n📅 انقضا: {fmt_date(u['expires'])}"
-    await q.message.reply_text(msg)
+    await q.message.reply_text(
+        "🎙 Sonic Text | ربات ترجمه و تبدیل متن به صدا\n\n"
+        "متنتون رو بفرستید، زبان مقصد رو انتخاب کنید و فایل صوتی آماده رو بگیرید.\n\n"
+        "🌍 ۱۰ زبان: انگلیسی، عربی، ترکی، فرانسوی، آلمانی، اسپانیایی، فارسی، چینی، هندی، ایتالیایی\n"
+        "🎁 تست رایگان با ۱۰۰ کاراکتر\n"
+        "💎 اشتراک ماهانه: ۲۵۰,۰۰۰ تومان\n\n"
+        f"📩 پشتیبانی: {SUPPORT_ID}"
+    )
 
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
